@@ -5,11 +5,11 @@
 //! - explicit file paths are always kept;
 //! - `.sqlfluffignore` (gitignore-style) and `core.ignore_paths` are honored.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use regex::Regex;
-use walkdir::WalkDir;
 
 /// A compiled gitignore-style pattern, anchored at `base`.
 pub struct IgnorePattern {
@@ -157,6 +157,11 @@ fn root_ignore_specs(root_ignore_paths: &[String], working_dir: &Path) -> Vec<Ig
 /// Walk `abs_dir` (absolute, so paths line up with the ignore-spec bases) and
 /// collect matching files, reported relative to `orig_dir` (the path as the
 /// caller typed it).
+///
+/// Walks top-down per directory so `.sqlfluffignore` / config-file
+/// `ignore_paths` are loaded before visiting entries in that directory,
+/// ignored subdirectories are pruned without descending into them, and inner
+/// ignore specs are popped when leaving their subtree.
 fn collect_dir(
     abs_dir: &Path,
     orig_dir: &Path,
@@ -164,45 +169,77 @@ fn collect_dir(
     ignore_paths: &[IgnoreSpec],
     out: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    // Load `.sqlfluffignore` files we encounter, applying them to their subtree.
     let mut specs: Vec<IgnoreSpec> = Vec::new();
+    collect_dir_rec(abs_dir, orig_dir, exts, ignore_paths, &mut specs, out)
+}
 
-    for entry in WalkDir::new(abs_dir).sort_by_file_name() {
+fn collect_dir_rec(
+    abs_dir: &Path,
+    orig_dir: &Path,
+    exts: &[String],
+    ignore_paths: &[IgnoreSpec],
+    specs: &mut Vec<IgnoreSpec>,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut entries = Vec::new();
+    for entry in
+        std::fs::read_dir(abs_dir).with_context(|| format!("walking {}", abs_dir.display()))?
+    {
         let entry = entry.with_context(|| format!("walking {}", abs_dir.display()))?;
-        let path = entry.path();
-
-        if entry.file_type().is_file()
-            && path.file_name() == Some(std::ffi::OsStr::new(".sqlfluffignore"))
-        {
-            if let Some(parent) = path.parent() {
-                let text = std::fs::read_to_string(path).unwrap_or_default();
-                specs.push(IgnoreSpec::from_lines(parent, &text));
-            }
-            continue;
-        }
-
-        // Inner config files contribute `ignore_paths` for their subtree.
-        if entry.file_type().is_file() && is_config_filename(path) {
-            if let Some(parent) = path.parent() {
-                let patterns = crate::config::ignore_paths_from_file(path);
-                if !patterns.is_empty() {
-                    specs.push(IgnoreSpec::from_lines(parent, &patterns.join("\n")));
-                }
-            }
-            continue;
-        }
-
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        if !matches_ext(path, exts) {
-            continue;
-        }
-        if is_ignored(path, &specs) || is_ignored(path, ignore_paths) {
-            continue;
-        }
-        out.push(orig_dir.join(path.strip_prefix(abs_dir).unwrap_or(path)));
+        let file_name = entry.file_name();
+        let file_type = entry
+            .file_type()
+            .with_context(|| format!("walking {}", abs_dir.display()))?;
+        entries.push((file_name, entry.path(), file_type));
     }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let prev_specs_len = specs.len();
+
+    // Pass 1: load `.sqlfluffignore` and inner config `ignore_paths` for this
+    // directory before filtering any files or subdirectories beneath it.
+    for (file_name, path, file_type) in &entries {
+        if !file_type.is_file() {
+            continue;
+        }
+        if file_name.as_os_str() == OsStr::new(".sqlfluffignore") {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            specs.push(IgnoreSpec::from_lines(abs_dir, &text));
+        } else if is_config_filename(path) {
+            let patterns = crate::config::ignore_paths_from_file(path);
+            if !patterns.is_empty() {
+                specs.push(IgnoreSpec::from_lines(abs_dir, &patterns.join("\n")));
+            }
+        }
+    }
+
+    // Pass 2: visit files and non-ignored subdirectories in deterministic
+    // sorted order.
+    for (file_name, path, file_type) in entries {
+        if file_type.is_dir() {
+            if is_ignored(&path, specs) || is_ignored(&path, ignore_paths) {
+                continue;
+            }
+            let next_orig = orig_dir.join(&file_name);
+            collect_dir_rec(&path, &next_orig, exts, ignore_paths, specs, out)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        if file_name.as_os_str() == OsStr::new(".sqlfluffignore") || is_config_filename(&path) {
+            continue;
+        }
+        if !matches_ext(&path, exts) {
+            continue;
+        }
+        if is_ignored(&path, specs) || is_ignored(&path, ignore_paths) {
+            continue;
+        }
+        out.push(orig_dir.join(&file_name));
+    }
+
+    specs.truncate(prev_specs_len);
     Ok(())
 }
 
@@ -281,5 +318,55 @@ mod tests {
         assert!(matches_ext(Path::new("Foo.SQL"), &exts));
         assert!(matches_ext(Path::new("foo.sql.j2"), &exts));
         assert!(!matches_ext(Path::new("foo.py"), &exts));
+    }
+
+    #[test]
+    fn ignored_dirs_are_pruned_before_descent() {
+        // Ignored subdirectories must be pruned rather than walked — including
+        // ones that sort before `.sqlfluffignore` (e.g. `.aaa`).
+        let base =
+            std::env::temp_dir().join(format!("sqlfluffrs_discovery_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join(".aaa").join("deep")).unwrap();
+        std::fs::create_dir_all(base.join("ignored").join("nested")).unwrap();
+        std::fs::create_dir_all(base.join("models")).unwrap();
+        std::fs::write(base.join(".sqlfluffignore"), ".aaa/\nignored/\n").unwrap();
+        std::fs::write(base.join(".aaa").join("deep").join("skip.sql"), "select 1").unwrap();
+        std::fs::write(
+            base.join("ignored").join("nested").join("skip.sql"),
+            "select 1",
+        )
+        .unwrap();
+        // A broken pyproject.toml inside an ignored directory should never even
+        // be opened because the directory is pruned before descent.
+        std::fs::write(base.join("ignored").join("pyproject.toml"), "[[[invalid").unwrap();
+        std::fs::write(base.join("models").join("keep.sql"), "select 1").unwrap();
+
+        let exts = vec![".sql".to_string()];
+        let found =
+            discover_files(&[base.to_string_lossy().to_string()], &exts, &[], &base).unwrap();
+        assert_eq!(found, vec![base.join("models").join("keep.sql")]);
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn negated_pattern_inside_unpruned_dir_keeps_matching_file() {
+        let base = std::env::temp_dir().join(format!(
+            "sqlfluffrs_discovery_negate_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("models")).unwrap();
+        std::fs::write(base.join(".sqlfluffignore"), "models/*\n!models/keep.sql\n").unwrap();
+        std::fs::write(base.join("models").join("skip.sql"), "select 1").unwrap();
+        std::fs::write(base.join("models").join("keep.sql"), "select 1").unwrap();
+
+        let exts = vec![".sql".to_string()];
+        let found =
+            discover_files(&[base.to_string_lossy().to_string()], &exts, &[], &base).unwrap();
+        assert_eq!(found, vec![base.join("models").join("keep.sql")]);
+
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
