@@ -2288,28 +2288,40 @@ def test__rust_parser__lazy_rebuild_keeps_rust_rules_active_after_fix(monkeypatc
 def test__rust_engine__parse_paths_caches_dir_config_and_isolates_inline(
     tmp_path, monkeypatch
 ):
-    """engine_parse_paths resolves dir config once and isolates inline overrides."""
-    from pathlib import Path
-
+    """engine_parse_paths caches per directory and isolates inline overrides."""
     import sqlfluffrs
     from sqlfluff.core import FluffConfig
 
     if not hasattr(sqlfluffrs, "engine_parse_paths"):
         pytest.skip("engine_parse_paths not available in sqlfluffrs")
 
-    (tmp_path / "01_inline.sql").write_text(
+    ansi_dir = tmp_path / "01_ansi"
+    ansi_dir.mkdir()
+    (ansi_dir / ".sqlfluff").write_text(
+        "[sqlfluff]\ndialect = ansi\n", encoding="utf-8"
+    )
+    (ansi_dir / "01_inline.sql").write_text(
         "-- sqlfluff:dialect:postgres\nVACUUM ANALYZE foo;\n", encoding="utf-8"
     )
-    (tmp_path / "02_still_ansi.sql").write_text(
+    (ansi_dir / "02_still_ansi.sql").write_text(
         "VACUUM ANALYZE foo;\n", encoding="utf-8"
     )
-    (tmp_path / "03_plain.sql").write_text("SELECT 2;\n", encoding="utf-8")
+    (ansi_dir / "03_plain.sql").write_text("SELECT 2;\n", encoding="utf-8")
+
+    pg_dir = tmp_path / "02_pg"
+    pg_dir.mkdir()
+    (pg_dir / ".sqlfluff").write_text(
+        "[sqlfluff]\ndialect = postgres\n", encoding="utf-8"
+    )
+    (pg_dir / "01_pg.sql").write_text("VACUUM ANALYZE foo;\n", encoding="utf-8")
+    (pg_dir / "02_pg.sql").write_text("VACUUM ANALYZE bar;\n", encoding="utf-8")
+
     ignored = tmp_path / "ignored_dir"
     ignored.mkdir()
     (ignored / "skip.sql").write_text("SELECT 3;\n", encoding="utf-8")
     (tmp_path / ".sqlfluffignore").write_text("ignored_dir/\n", encoding="utf-8")
 
-    cfg = FluffConfig(overrides={"dialect": "ansi", "templater": "raw"})
+    cfg = FluffConfig.from_string("[sqlfluff]\ndialect = ansi\ntemplater = raw\n")
     calls = []
     orig_make_child = FluffConfig.make_child_from_path
 
@@ -2320,15 +2332,129 @@ def test__rust_engine__parse_paths_caches_dir_config_and_isolates_inline(
     monkeypatch.setattr(FluffConfig, "make_child_from_path", spy_make_child)
 
     results = sqlfluffrs.engine_parse_paths([str(tmp_path)], cfg, None)
-    assert [Path(r["fname"]).name for r in results] == [
+    by_name = {Path(r["fname"]).name: r for r in results}
+    assert list(by_name) == [
         "01_inline.sql",
         "02_still_ansi.sql",
         "03_plain.sql",
+        "01_pg.sql",
+        "02_pg.sql",
     ]
-    # All three files share one directory, so make_child_from_path runs once.
-    assert len(calls) == 1
+    # Five files across two directories: make_child_from_path runs once per dir.
+    assert len(calls) == 2
     # 01_inline.sql used postgres via inline directive; 02_still_ansi.sql stayed
     # on ansi (proving inline overrides do not mutate the cached dir config).
-    assert results[0]["parse_errors"] == [] and results[0]["lex_errors"] == []
-    assert results[1]["parse_errors"] != []
-    assert results[2]["parse_errors"] == [] and results[2]["lex_errors"] == []
+    assert (
+        by_name["01_inline.sql"]["parse_errors"] == []
+        and by_name["01_inline.sql"]["lex_errors"] == []
+    )
+    assert by_name["02_still_ansi.sql"]["parse_errors"] != []
+    assert (
+        by_name["03_plain.sql"]["parse_errors"] == []
+        and by_name["03_plain.sql"]["lex_errors"] == []
+    )
+    # pg_dir resolved its own .sqlfluff (dialect = postgres) independently of ansi_dir.
+    assert (
+        by_name["01_pg.sql"]["parse_errors"] == []
+        and by_name["01_pg.sql"]["lex_errors"] == []
+    )
+    assert (
+        by_name["02_pg.sql"]["parse_errors"] == []
+        and by_name["02_pg.sql"]["lex_errors"] == []
+    )
+
+
+@pytest.mark.skipif(not _HAS_RUST_PARSER, reason="Rust parser not available")
+def test__rust_engine__parse_paths_relative_paths_cache_per_dir(tmp_path, monkeypatch):
+    """Relative input paths resolve against cwd and cache per parent directory."""
+    import sqlfluffrs
+    from sqlfluff.core import FluffConfig
+
+    if not hasattr(sqlfluffrs, "engine_parse_paths"):
+        pytest.skip("engine_parse_paths not available in sqlfluffrs")
+
+    dir_a = tmp_path / "dir_a"
+    dir_a.mkdir()
+    (dir_a / ".sqlfluff").write_text("[sqlfluff]\ndialect = ansi\n", encoding="utf-8")
+    (dir_a / "a1.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    (dir_a / "a2.sql").write_text("VACUUM ANALYZE foo;\n", encoding="utf-8")
+
+    dir_b = tmp_path / "dir_b"
+    dir_b.mkdir()
+    (dir_b / ".sqlfluff").write_text(
+        "[sqlfluff]\ndialect = postgres\n", encoding="utf-8"
+    )
+    (dir_b / "b1.sql").write_text("VACUUM ANALYZE foo;\n", encoding="utf-8")
+    (dir_b / "b2.sql").write_text("VACUUM ANALYZE bar;\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    cfg = FluffConfig.from_string("[sqlfluff]\ndialect = ansi\ntemplater = raw\n")
+    calls = []
+    orig_make_child = FluffConfig.make_child_from_path
+
+    def spy_make_child(self, path, require_dialect=True):
+        calls.append(path)
+        return orig_make_child(self, path, require_dialect=require_dialect)
+
+    monkeypatch.setattr(FluffConfig, "make_child_from_path", spy_make_child)
+
+    results = sqlfluffrs.engine_parse_paths(["dir_a", "dir_b"], cfg, None)
+    by_name = {Path(r["fname"]).name: r for r in results}
+    assert list(by_name) == ["a1.sql", "a2.sql", "b1.sql", "b2.sql"]
+    assert len(calls) == 2
+    assert by_name["a1.sql"]["parse_errors"] == []
+    assert by_name["a2.sql"]["parse_errors"] != []
+    assert by_name["b1.sql"]["parse_errors"] == []
+    assert by_name["b2.sql"]["parse_errors"] == []
+
+
+@pytest.mark.skipif(not _HAS_RUST_PARSER, reason="Rust parser not available")
+def test__rust_engine__parse_paths_stdin_and_error_filtering(monkeypatch):
+    """Stdin bypasses dir-config lookup, applies inline directives, and filters errors."""
+    import sqlfluffrs
+    from sqlfluff.core import FluffConfig
+
+    if not hasattr(sqlfluffrs, "engine_parse_paths"):
+        pytest.skip("engine_parse_paths not available in sqlfluffrs")
+
+    calls = []
+    orig_make_child = FluffConfig.make_child_from_path
+
+    def spy_make_child(self, path, require_dialect=True):
+        calls.append(path)
+        return orig_make_child(self, path, require_dialect=require_dialect)
+
+    monkeypatch.setattr(FluffConfig, "make_child_from_path", spy_make_child)
+
+    cfg_inline = FluffConfig(overrides={"dialect": "ansi", "templater": "raw"})
+    res_inline = sqlfluffrs.engine_parse_paths(
+        ["-"],
+        cfg_inline,
+        None,
+        stdin_content="-- sqlfluff:dialect:postgres\nVACUUM ANALYZE foo;\n",
+    )
+    assert len(res_inline) == 1
+    assert res_inline[0]["fname"] == "stdin"
+    assert res_inline[0]["parse_errors"] == [] and res_inline[0]["lex_errors"] == []
+    assert calls == []
+
+    cfg_plain = FluffConfig(overrides={"dialect": "ansi", "templater": "raw"})
+    res_err = sqlfluffrs.engine_parse_paths(
+        ["-"],
+        cfg_plain,
+        None,
+        stdin_content="VACUUM ANALYZE foo;\n",
+    )
+    assert res_err[0]["parse_errors"] != []
+
+    cfg_ignore = FluffConfig(
+        overrides={"dialect": "ansi", "templater": "raw", "ignore": "parsing"}
+    )
+    res_ignored = sqlfluffrs.engine_parse_paths(
+        ["-"],
+        cfg_ignore,
+        None,
+        stdin_content="VACUUM ANALYZE foo;\n",
+    )
+    assert res_ignored[0]["parse_errors"] == []
+    assert calls == []
