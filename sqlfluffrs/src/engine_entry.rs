@@ -10,7 +10,8 @@
 //! re-resolution. Results are returned as records + pass-through Python objects
 //! so the existing `commands.py` output/exit-code code stays byte-identical.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pyo3::prelude::*;
@@ -52,6 +53,9 @@ fn filter_templater_violations<'py>(
     child: &Bound<'py, PyAny>,
     violations: Bound<'py, PyList>,
 ) -> PyResult<Bound<'py, PyList>> {
+    if violations.is_empty() {
+        return Ok(violations);
+    }
     let ignore = child.call_method1("get", ("ignore",))?;
     let warnings = child.call_method1("get", ("warnings",))?;
     let out = PyList::empty(child.py());
@@ -86,15 +90,6 @@ fn get_str<'py>(config: &Bound<'py, PyAny>, val: &str, section: Option<&str>) ->
         return None;
     }
     v.extract::<String>().ok()
-}
-
-/// Whether template blocks emit indent metas (default true), mirroring the
-/// `[sqlfluff:indentation] template_blocks_indent` flag.
-fn template_blocks_indent(config: &Bound<'_, PyAny>) -> bool {
-    indent_config(config)
-        .get("template_blocks_indent")
-        .copied()
-        .unwrap_or(true)
 }
 
 /// The boolean entries of the `[sqlfluff:indentation]` section, for the parser's
@@ -134,24 +129,54 @@ fn parse_limits(config: &Bound<'_, PyAny>) -> ParseLimits {
     }
 }
 
-/// The per-file config: `make_child_from_path` for a real file (re-resolves
-/// per-directory config, matching `load_raw_file_and_config`), or the passed
-/// root config for stdin. Then apply inline `-- sqlfluff:` directives.
+/// The per-file config: cached per parent directory via `make_child_from_path`
+/// (mirroring `Linter._dir_config`), or the passed root config for stdin.
+/// Copies and applies inline `-- sqlfluff:` directives only when `raw` mentions
+/// `sqlfluff`, matching `Linter.load_raw_file_and_config`.
 fn child_config<'py>(
+    py: Python<'py>,
     config: &Bound<'py, PyAny>,
+    dir_configs: &mut HashMap<PathBuf, Py<PyAny>>,
+    cwd: &Path,
     fname: &str,
     is_stdin: bool,
     raw: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let child = if is_stdin {
-        config.clone()
+    if is_stdin {
+        let child = config.clone();
+        if raw.contains("sqlfluff") {
+            child.call_method1("process_raw_file_for_config", (raw, fname))?;
+        }
+        return Ok(child);
+    }
+
+    let p = Path::new(fname);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
     } else {
-        let kwargs = PyDict::new(config.py());
-        kwargs.set_item("require_dialect", false)?;
-        config.call_method("make_child_from_path", (fname,), Some(&kwargs))?
+        cwd.join(p)
     };
-    child.call_method1("process_raw_file_for_config", (raw, fname))?;
-    Ok(child)
+    let dir = abs
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cwd.to_path_buf());
+
+    let dir_cfg = if let Some(cached) = dir_configs.get(&dir) {
+        cached.bind(py).clone()
+    } else {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("require_dialect", false)?;
+        let built = config.call_method("make_child_from_path", (fname,), Some(&kwargs))?;
+        dir_configs.insert(dir, built.clone().unbind());
+        built
+    };
+
+    if !raw.contains("sqlfluff") {
+        return Ok(dir_cfg);
+    }
+    let file_cfg = dir_cfg.call_method0("copy")?;
+    file_cfg.call_method1("process_raw_file_for_config", (raw, fname))?;
+    Ok(file_cfg)
 }
 
 /// Reverse-dispatch templating to the Python templater, exactly as
@@ -230,20 +255,26 @@ fn parse_variant_to_record<'py>(
     let dialect = pipeline::resolve_dialect_by_name(get_str(child, "dialect", None).as_deref())
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
 
-    let tbi = template_blocks_indent(child);
     let indent = indent_config(child);
+    let tbi = indent
+        .get("template_blocks_indent")
+        .copied()
+        .unwrap_or(true);
     let limits = parse_limits(child);
 
-    // Pure-Rust lex+parse. `catch_unwind` guards the parser's hard iteration-limit
-    // `panic!` so a pathological/huge file degrades to null segments (like the
-    // Python path) instead of crashing the interpreter. Recoverable parse errors
-    // (depth/node limits, unmatched input) come back as `Err` and are handled the
-    // same way. No Python objects are touched inside the closure.
-    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (tokens, lex_errors) = pipeline::lex_variant(&templated, dialect, tbi);
-        let node = pipeline::parse_tokens(&tokens, dialect, indent, limits);
-        (lex_errors, node)
-    }));
+    // Pure-Rust lex+parse with the GIL released. `catch_unwind` guards the
+    // parser's hard iteration-limit `panic!` so a pathological/huge file
+    // degrades to null segments (like the Python path) instead of crashing
+    // the interpreter. Recoverable parse errors (depth/node limits, unmatched
+    // input) come back as `Err` and are handled the same way. No Python
+    // objects are touched inside the closure.
+    let parsed = py.detach(|| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (tokens, lex_errors) = pipeline::lex_variant(&templated, dialect, tbi);
+            let node = pipeline::parse_tokens(&tokens, dialect, indent, limits);
+            (lex_errors, node)
+        }))
+    });
 
     match parsed {
         Ok((lex_errors, Ok(node))) => {
@@ -288,6 +319,9 @@ pub fn engine_parse_paths<'py>(
 ) -> PyResult<Vec<Py<PyDict>>> {
     let is_stdin = paths.iter().any(|p| p == "-");
 
+    let cwd =
+        std::env::current_dir().map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
+
     // (fname, raw) work-list — Rust drives discovery / file reading.
     let mut files: Vec<(String, String)> = Vec::new();
     if is_stdin {
@@ -306,8 +340,6 @@ pub fn engine_parse_paths<'py>(
             exts
         };
         let ignore_paths = read_str_list(&config, "ignore_paths");
-        let cwd = std::env::current_dir()
-            .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
         let discovered = discovery::discover_files(&paths, &exts, &ignore_paths, &cwd)
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         for path in discovered {
@@ -318,9 +350,10 @@ pub fn engine_parse_paths<'py>(
     }
 
     let formatter_ref = formatter.as_ref();
+    let mut dir_configs: HashMap<PathBuf, Py<PyAny>> = HashMap::new();
     let mut out = Vec::with_capacity(files.len());
     for (fname, raw) in files {
-        let child = child_config(&config, &fname, is_stdin, &raw)?;
+        let child = child_config(py, &config, &mut dir_configs, &cwd, &fname, is_stdin, &raw)?;
         let (variants, templater_violations) =
             render_via_python(py, &child, &raw, &fname, formatter_ref)?;
         // Only violations that survive the `ignore`/`warnings` config filters
@@ -335,10 +368,10 @@ pub fn engine_parse_paths<'py>(
         if let Some(root) = variants.first() {
             let (record, mut lex_errors, mut parse_errors) =
                 parse_variant_to_record(py, &child, root, code_only, include_meta)?;
-            if errors_filtered_out(&child, "lexing", "LXR") {
+            if !lex_errors.is_empty() && errors_filtered_out(&child, "lexing", "LXR") {
                 lex_errors.clear();
             }
-            if errors_filtered_out(&child, "parsing", "PRS") {
+            if !parse_errors.is_empty() && errors_filtered_out(&child, "parsing", "PRS") {
                 parse_errors.clear();
             }
             dict.set_item("segments", record)?;

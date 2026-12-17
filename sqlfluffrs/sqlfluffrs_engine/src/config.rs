@@ -8,13 +8,19 @@
 //!   `--config` extra file → CLI `--key value` overrides → inline `-- sqlfluff:`
 //!   directives scanned from the file itself.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 
 /// SQLFluff's built-in defaults, embedded so resolution matches Python exactly.
 const DEFAULT_CONFIG_CFG: &str = include_str!("../../../src/sqlfluff/core/default_config.cfg");
+
+/// Parsed built-in defaults, computed once per process instead of re-parsing
+/// `default_config.cfg` on every `ResolvedConfig::resolve()` call.
+static DEFAULT_CONFIG_MAP: LazyLock<ConfigMap> = LazyLock::new(|| parse_ini(DEFAULT_CONFIG_CFG));
 
 /// Config files searched for in each directory of the hierarchy.
 const CONFIG_FILENAMES: &[&str] = &[
@@ -309,7 +315,7 @@ impl ResolvedConfig {
         ignore_local_config: bool,
         cli_overrides: ConfigMap,
     ) -> Result<Self> {
-        let mut map = parse_ini(DEFAULT_CONFIG_CFG);
+        let mut map = DEFAULT_CONFIG_MAP.clone();
 
         if !ignore_local_config {
             for dir in ancestor_dirs(working_dir) {
@@ -331,18 +337,32 @@ impl ResolvedConfig {
     }
 
     /// Apply inline `-- sqlfluff:` directives scanned from a raw SQL file,
-    /// returning a new (cloned) config (mirrors `process_raw_file_for_config`).
-    pub fn with_inline_directives(&self, raw_sql: &str) -> Self {
-        let mut map = self.map.clone();
+    /// borrowing `self` when no inline directives are present and cloning only
+    /// when a directive actually modifies the config.
+    pub fn with_inline_directives_cow(&self, raw_sql: &str) -> Cow<'_, Self> {
+        if !raw_sql.contains("sqlfluff") {
+            return Cow::Borrowed(self);
+        }
+        let mut owned: Option<ConfigMap> = None;
         for line in raw_sql.lines() {
             let trimmed = line.trim_start();
             if trimmed.starts_with("-- sqlfluff") || trimmed.starts_with("--sqlfluff") {
                 if let Some((path, value)) = parse_inline_directive(trimmed) {
-                    insert_path(&mut map, &path, coerce_value(&value));
+                    let map = owned.get_or_insert_with(|| self.map.clone());
+                    insert_path(map, &path, coerce_value(&value));
                 }
             }
         }
-        Self { map }
+        match owned {
+            Some(map) => Cow::Owned(Self { map }),
+            None => Cow::Borrowed(self),
+        }
+    }
+
+    /// Apply inline `-- sqlfluff:` directives scanned from a raw SQL file,
+    /// returning a new (cloned) config (mirrors `process_raw_file_for_config`).
+    pub fn with_inline_directives(&self, raw_sql: &str) -> Self {
+        self.with_inline_directives_cow(raw_sql).into_owned()
     }
 
     /// Look up a scalar value by dotted path, returning its string form.
@@ -414,10 +434,10 @@ impl ResolvedConfig {
 
     /// Whether template blocks should emit indent meta segments (default true).
     pub fn template_blocks_indent(&self) -> bool {
-        self.indentation_bools()
-            .get("template_blocks_indent")
-            .copied()
-            .unwrap_or(true)
+        match self.get(&["indentation", "template_blocks_indent"]) {
+            Some(ConfigValue::Bool(b)) => *b,
+            _ => true,
+        }
     }
 
     /// Comma-separated `core.ignore_paths` as a trimmed, non-empty list.
@@ -550,5 +570,22 @@ mod tests {
         };
         assert_eq!(rc.templater(), "jinja");
         assert!(rc.sql_file_exts().contains(&".sql".to_string()));
+    }
+
+    #[test]
+    fn inline_directives_cow_borrows_when_absent() {
+        let rc = ResolvedConfig {
+            map: DEFAULT_CONFIG_MAP.clone(),
+        };
+        let borrowed = rc.with_inline_directives_cow("SELECT 1;\n");
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+
+        let comment_only =
+            rc.with_inline_directives_cow("-- mentions sqlfluff in a comment\nSELECT 1;\n");
+        assert!(matches!(comment_only, Cow::Borrowed(_)));
+
+        let modified = rc.with_inline_directives_cow("-- sqlfluff:dialect:postgres\nSELECT 1;\n");
+        assert!(matches!(modified, Cow::Owned(_)));
+        assert_eq!(modified.dialect().as_deref(), Some("postgres"));
     }
 }

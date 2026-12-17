@@ -11,6 +11,7 @@ mod cli;
 mod output;
 mod templating;
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -80,20 +81,32 @@ fn run(cli: &Cli) -> Result<u8> {
     // the stream would not be valid json/yaml.
     let mut machine_docs: Vec<output::MachineDoc> = Vec::new();
 
+    // Cache resolved directory configs so files sharing a directory don't
+    // re-walk ancestors and re-parse `.sqlfluff`/`pyproject.toml`/`tox.ini`.
+    let mut dir_configs: HashMap<PathBuf, ResolvedConfig> = HashMap::new();
+    dir_configs.insert(cwd.clone(), base_config);
+
     for input in inputs {
-        // Resolve config relative to the file, then apply inline directives.
-        let file_config = ResolvedConfig::resolve(
-            &input.base_dir,
-            core.config.as_deref(),
-            core.ignore_local_config,
-            overrides.clone(),
-        )?
-        .with_inline_directives(&input.raw);
+        // Resolve config once per unique directory, then apply inline directives
+        // without cloning when the file has none.
+        let dir_config = match dir_configs.entry(input.base_dir.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let resolved = ResolvedConfig::resolve(
+                    &input.base_dir,
+                    core.config.as_deref(),
+                    core.ignore_local_config,
+                    overrides.clone(),
+                )?;
+                e.insert(resolved)
+            }
+        };
+        let file_config = dir_config.with_inline_directives_cow(&input.raw);
 
         let code = match process(
             cli,
             &input,
-            &file_config,
+            file_config.as_ref(),
             multiple,
             out_file.as_mut(),
             &mut machine_docs,
